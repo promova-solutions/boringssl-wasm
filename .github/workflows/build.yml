@@ -1,0 +1,161 @@
+# Builds BoringSSL for WebAssembly and, when a release is published, attaches the result to it.
+#
+# Source: exactly the BoringSSL that boring-sys $BORING_SYS_VERSION vendors (deps/boringssl of its crates.io tarball,
+# checked against the published sha256), unpatched, so the boring crates at that version bind to these headers.
+# Toolchain: the official wasi-sdk image, pinned by digest. Output: libcrypto.a and libssl.a (wasm32-wasip1 objects,
+# linkable from Rust's wasm32-unknown-unknown) with their headers. libcrypto.a also carries ulibc (ulibc/): the C
+# library and C++ runtime functions BoringSSL calls, all weak, so whoever links may replace any (malloc, say). Only
+# $REQUIRED is left for the embedder to define: what only JavaScript has. No wasi-libc, so no WASI imports.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BORING_SYS_VERSION: 5.6.1
+  BORING_SYS_SHA256: c3be6e18ffdb4eb2bed4ecafb8cea7bdce3eae02350814035ba62c560ddb959f
+  # The google/boringssl commit boring-sys 5.6.1 pins (cloudflare/boring bc01bd82), for the record only.
+  BORINGSSL_COMMIT: d3bf4795ad5b79d646cddf2fec687da5b9b502db
+  # wasi-sdk 34 (LLVM 23), index digest: amd64 and arm64. Its clang and wasi-libc's headers; none of its libraries.
+  WASI_SDK_IMAGE: ghcr.io/webassembly/wasi-sdk@sha256:52595085a0ffbaf574d8d678a9aa81305f0b3af81c639291f15bc7713e42848e
+  TARGET: wasm32-wasip1
+  # The features rustc enables for wasm32-unknown-unknown (rustc --print cfg), spelled out instead of clang's default.
+  WASM_FLAGS: -mcpu=mvp -mbulk-memory -mmultivalue -mmutable-globals -mnontrapping-fptoint -mreference-types -msign-ext
+  # A Worker has no sockets, file descriptors or files; smaller curve25519 tables; one thread, so no locks.
+  DEFINES: >-
+    -DOPENSSL_NO_SOCK -DOPENSSL_NO_POSIX_IO -DOPENSSL_NO_FILESYSTEM -DOPENSSL_SMALL
+    -DOPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED
+  # What the two libraries, ulibc included, still need from whoever links them.
+  REQUIRED: getentropy gettimeofday
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # gh release upload, on a published release
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Name the artifact (release tag, or commit)
+        run: echo "NAME=boringssl-$TARGET-${TAG:-${GITHUB_SHA::12}}" >> "$GITHUB_ENV"
+
+      - name: Download BoringSSL (boring-sys crate, sha256 checked)
+        run: |
+          curl -fsSL --retry 3 -o boring-sys.crate \
+            "https://static.crates.io/crates/boring-sys/boring-sys-$BORING_SYS_VERSION.crate"
+          echo "$BORING_SYS_SHA256  boring-sys.crate" | sha256sum -c -
+          mkdir src
+          tar -xzf boring-sys.crate -C src --strip-components=3 "boring-sys-$BORING_SYS_VERSION/deps/boringssl"
+
+      # BoringSSL appends -ggdb; the per-config flags come after it, so -g0 there wins.
+      - name: Build libcrypto and libssl, with ulibc in libcrypto (wasi-sdk image)
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/w" -w /w -e TARGET -e WASM_FLAGS -e DEFINES \
+            "$WASI_SDK_IMAGE" sh -euc '
+              flags="$WASM_FLAGS $DEFINES -ffile-prefix-map=/w/src=boringssl"
+              cmake -S src -B build -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE=/opt/wasi-sdk/share/cmake/wasi-sdk-p1.cmake -DWASI_SDK_PREFIX=/opt/wasi-sdk \
+                -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DOPENSSL_NO_ASM=1 \
+                -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags -fno-exceptions -fno-rtti" \
+                -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -g0" -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -g0"
+              cmake --build build --target crypto ssl
+
+              bin=/opt/wasi-sdk/bin
+              cc="$bin/clang --target=$TARGET $WASM_FLAGS -O3 -g0"
+              for f in ulibc/*.c; do
+                $cc -std=c11 -fno-builtin -Wall -Wextra -Werror -c "$f" -o "build/ulibc-$(basename "$f" .c).o"
+              done
+              $bin/llvm-ar rsD build/libcrypto.a build/ulibc-*.o
+
+              # What the two libraries leave to whoever links them, C++ names demangled alongside.
+              $bin/llvm-nm -j --defined-only build/libcrypto.a build/libssl.a | sort -u > build/defined
+              $bin/llvm-nm -j --undefined-only build/libcrypto.a build/libssl.a | sort -u \
+                | comm -23 - build/defined | grep -vx -e __stack_pointer -e __indirect_function_table > build/symbols
+              $bin/llvm-cxxfilt < build/symbols | paste build/symbols - \
+                | awk -F "\t" "{ print (\$1 == \$2 ? \$1 : \$1 \"\t\" \$2) }" > build/required-symbols.txt
+
+              # The wasi-libc C headers BoringSSL was compiled against, for the consumer s bindgen (--sysroot).
+              mkdir -p build/sysroot/include
+              cp -R /opt/wasi-sdk/share/wasi-sysroot/include/$TARGET build/sysroot/include/
+              (cd build/sysroot/include/$TARGET && rm -rf c++ eh noeh)  # C headers only
+              cp /opt/wasi-sdk/VERSION build/wasi-sdk-VERSION
+            '
+
+      - name: Check what is left to the embedder
+        run: |
+          left=$(cut -f1 build/required-symbols.txt | xargs)
+          [ "$left" = "$REQUIRED" ] || { echo "::error::left to the embedder: $left (expected: $REQUIRED)"; exit 1; }
+
+      - name: Package
+        run: |
+          mkdir -p "$NAME/lib"
+          cp build/libcrypto.a build/libssl.a "$NAME/lib/"
+          cp -R src/include "$NAME/include"
+          cp ulibc/ulibc.h "$NAME/include/"
+          cp -R build/sysroot "$NAME/sysroot"
+          cp build/required-symbols.txt "$NAME/"
+          cp src/LICENSE "$NAME/LICENSE"
+          cp README.md "$NAME/"
+          field() { sed -n "s/^$1: //p" build/wasi-sdk-VERSION; }
+          jq -n --arg name "$NAME" --arg target "$TARGET" --arg crate "$BORING_SYS_VERSION" \
+            --arg crate_sha256 "$BORING_SYS_SHA256" --arg upstream "$BORINGSSL_COMMIT" \
+            --arg api "$(sed -n 's/^#define BORINGSSL_API_VERSION //p' src/include/openssl/base.h)" \
+            --arg image "$WASI_SDK_IMAGE" --arg wasi_sdk "$(sed -n 1p build/wasi-sdk-VERSION)" \
+            --arg llvm "$(field llvm-version)" --arg wasi_libc "$(field wasi-libc)" \
+            --arg wasm_flags "$WASM_FLAGS" --arg defines "$DEFINES" --arg required "$REQUIRED" \
+            --arg commit "$GITHUB_SHA" \
+            '{
+              name: $name, target: $target, commit: $commit,
+              boringssl: {
+                source: "deps/boringssl of the boring-sys \($crate) crate (crates.io)", crate_sha256: $crate_sha256,
+                upstream_commit: $upstream, api_version: ($api | tonumber), patches: []
+              },
+              toolchain: {image: $image, wasi_sdk: $wasi_sdk, llvm: $llvm, wasi_libc_headers: $wasi_libc},
+              build: {
+                cmake: ["CMAKE_BUILD_TYPE=Release", "BUILD_SHARED_LIBS=OFF", "BUILD_TESTING=OFF", "OPENSSL_NO_ASM=1"],
+                targets: ["crypto", "ssl"], wasm_flags: $wasm_flags,
+                defines: ($defines | split(" ") | map(ltrimstr("-D"))),
+                cxxflags: "-fno-exceptions -fno-rtti", opt: "-O3 -DNDEBUG -g0"
+              },
+              ulibc: {
+                in: "lib/libcrypto.a", weak: true, header: "include/ulibc.h",
+                embedder_defines: ($required | split(" ")),
+                embedder_may_define: ["malloc", "calloc", "realloc", "free", "ulibc_stderr_write"]
+              }
+            }' > "$NAME/BUILD.json"
+          (cd "$NAME" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum > SHA256SUMS)
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode='a+rX,u+w,go-w' \
+            --pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime \
+            -cf - "$NAME" | gzip -9n > "$NAME.tar.gz"
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+
+      - name: Summary
+        run: |
+          {
+            echo "### $NAME"
+            echo '```'
+            ls -l "$NAME/lib" "$NAME.tar.gz" | awk 'NF > 2 { print $5, $NF }'
+            cat "$NAME.tar.gz.sha256"
+            echo
+            echo "left to the embedder:"
+            cat "$NAME/required-symbols.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$NAME.tar.gz" "$NAME.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --clobber
