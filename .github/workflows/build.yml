@@ -1,4 +1,5 @@
-# Builds BoringSSL for WebAssembly and, when a release is published, attaches the result to it.
+# Builds BoringSSL for WebAssembly. Every push to main (and a manual run on main) releases it, tagged with the UTC
+# time of the build (YYYYMMDD-HHMMSS); a pull request only builds.
 #
 # Source: exactly the BoringSSL that boring-sys $BORING_SYS_VERSION vendors (deps/boringssl of its crates.io tarball,
 # checked against the published sha256), unpatched, so the boring crates at that version bind to these headers.
@@ -12,8 +13,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  release:
-    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -40,16 +39,19 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     permissions:
-      contents: write # gh release upload, on a published release
+      contents: write # gh release create
     env:
-      TAG: ${{ github.event.release.tag_name }}
+      RELEASE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Name the artifact (release tag, or commit)
-        run: echo "NAME=boringssl-$TARGET-${TAG:-${GITHUB_SHA::12}}" >> "$GITHUB_ENV"
+      - name: Name the build (the release tag, or the commit when it does not release)
+        run: |
+          if [ "$RELEASE" = true ]; then tag=$(date -u +%Y%m%d-%H%M%S); else tag=${GITHUB_SHA::12}; fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "NAME=boringssl-$TARGET-$tag" >> "$GITHUB_ENV"
 
       - name: Download BoringSSL (boring-sys crate, sha256 checked)
         run: |
@@ -154,8 +156,19 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Attach to the release
-        if: github.event_name == 'release'
+      - name: Release
+        if: env.RELEASE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "$NAME.tar.gz" "$NAME.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+        run: |
+          {
+            echo "BoringSSL as boring-sys $BORING_SYS_VERSION vendors it (google/boringssl ${BORINGSSL_COMMIT::12}, API"
+            echo "version $(jq .boringssl.api_version "$NAME/BUILD.json")), built with wasi-sdk"
+            echo "$(jq -r .toolchain.wasi_sdk "$NAME/BUILD.json") from $GITHUB_SHA."
+            echo
+            echo "Left to the module that links it: $REQUIRED (README.md)."
+            echo
+            echo "\`$(cat "$NAME.tar.gz.sha256")\`"
+          } > notes.md
+          gh release create "$TAG" "$NAME.tar.gz" "$NAME.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md

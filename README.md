@@ -5,8 +5,8 @@ is JavaScript: a Rust Worker (`wasm32-unknown-unknown`), say. There is no libc t
 BoringSSL needs from a C library is in `libcrypto.a` (ulibc, below), except two functions only the host can give.
 
 One workflow, `.github/workflows/build.yml`, builds it: exactly the BoringSSL that boring-sys 5.6.1 vendors (API
-version 44, no patches), with the wasi-sdk 34 toolchain, pinned. Publishing a GitHub release attaches the build to it,
-named after the release's tag.
+version 44, no patches), with the wasi-sdk 34 toolchain, pinned. Every push to `main` releases it, tagged with the UTC
+time of the build (`YYYYMMDD-HHMMSS`); a pull request only builds.
 
 ## What a release holds
 
