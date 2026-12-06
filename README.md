@@ -66,31 +66,31 @@ tables), and for one thread only.
 
 - No files: `BIO_new_file`, `SSL_CTX_use_certificate_file` and the like fail; `getenv` finds nothing, so the default
   certificate paths are empty. Load keys, certificates and trust anchors from memory.
-- No sockets or file descriptors: no `SSL_set_fd`, no socket or fd BIOs. Move the bytes yourself: memory BIOs, a custom
-  BIO, or `boring`'s `SslStream` over your own transport.
+- No sockets or file descriptors: no `SSL_set_fd`, no socket or fd BIOs. Move the bytes yourself: memory BIOs or a
+  custom BIO, between `SSL_read`/`SSL_write` and your own transport.
 - One thread: `OPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED`, so no locks. Never share it between
   threads (a Worker isolate has one).
 
-## From Rust, with `boring`
+## From Rust, with `boring-sys`
 
-boring-sys links prebuilt libraries when told where they are, and runs bindgen on these headers. In
-`.cargo/config.toml`, with the release extracted at `<dir>`:
+Use boring-sys 5.6.1, unmodified from crates.io: the raw bindings, generated from these headers, linking these
+libraries. Not the `boring` crate above it: `boring` takes its C types from the `libc` crate, which defines none for
+`wasm32-unknown-unknown`, so it does not build there; boring-sys depends on nothing.
+
+boring-sys links prebuilt libraries when told where they are. In `.cargo/config.toml`, with the release extracted at
+`<dir>`; the names end in the target, so a native build of the same workspace still builds BoringSSL from source:
 
 ```toml
 [env]
-BORING_BSSL_PATH = "<dir>"
-BORING_BSSL_SYSROOT = "<dir>/sysroot"
+BORING_BSSL_PATH_wasm32_unknown_unknown = "<dir>"
+BORING_BSSL_SYSROOT_wasm32_unknown_unknown = "<dir>/sysroot"
 # Parse the headers as the libraries were compiled. clang hides every symbol by default for wasm, and bindgen skips
 # hidden functions: -fvisibility=default brings them back.
 BINDGEN_EXTRA_CLANG_ARGS_wasm32_unknown_unknown = "--target=wasm32-wasip1 -fvisibility=default"
 ```
 
-`boring` takes its C types from the `libc` crate (`libc::c_int`, `c_long`, `size_t`, `time_t`, `strlen`…), and `libc`
-defines none for `wasm32-unknown-unknown`. Until that changes, patch it (`[patch.crates-io]`) with a branch for
-`all(target_family = "wasm", target_os = "unknown")` that re-exports its `primitives` and adds `size_t = usize`,
-`ssize_t = isize`, `ptrdiff_t`, `intptr_t`, `uintptr_t`, `time_t = i64` and `extern "C" fn strlen`.
-
-Then the two functions, in the Worker's own crate:
+boring-sys then links `libcrypto.a` and `libssl.a`, and nothing else is needed: ulibc is inside. What is left are the
+two functions, in the Worker's own crate:
 
 ```rust
 use core::ffi::{c_int, c_void};
